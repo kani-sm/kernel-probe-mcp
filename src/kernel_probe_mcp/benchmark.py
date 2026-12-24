@@ -1,0 +1,539 @@
+"""Reproducible kernel benchmarking and version regression comparison.
+
+Never reuses cached benchmark measurements as if they were fresh runs.
+Statistical significance checks avoid overclaiming improvements when sample
+size is too small or measurement variance (CV) exceeds the observed delta.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+
+from .cache import ProbeStore
+from .config import ServerConfig
+from .diagnostics import ErrorCode, KernelProbeError
+from .hardware import detect_gpu_info, device_summary_dict
+from .models import (
+    BenchmarkEntry,
+    BenchmarkRequest,
+    BenchmarkResponse,
+    CompareVersionsRequest,
+    CompareVersionsResponse,
+    LatencyStats,
+    RegressionItem,
+)
+from .profiler import compute_latency_stats
+from .runner import run_worker_script
+from .security import compute_file_sha256, validate_kernel_path, validate_python_source
+
+
+def compare_sample_distributions(
+    baseline: LatencyStats,
+    candidate: LatencyStats,
+    *,
+    baseline_samples: list[float] | None = None,
+    candidate_samples: list[float] | None = None,
+    min_samples: int = 10,
+) -> dict[str, Any]:
+    """Compare baseline vs candidate latency conservatively."""
+    delta_us = round(candidate.median - baseline.median, 4)
+    pct_change = (
+        round(((candidate.median - baseline.median) / baseline.median) * 100.0, 2)
+        if baseline.median > 0
+        else None
+    )
+    speedup = (
+        round(baseline.median / candidate.median, 4)
+        if candidate.median > 0
+        else None
+    )
+
+    cv_base = (
+        round(baseline.std / baseline.mean, 4)
+        if baseline.std is not None and baseline.mean and baseline.mean > 0
+        else None
+    )
+    cv_cand = (
+        round(candidate.std / candidate.mean, 4)
+        if candidate.std is not None and candidate.mean and candidate.mean > 0
+        else None
+    )
+
+    n_ok = baseline.samples >= min_samples and candidate.samples >= min_samples
+    meaningful = False
+    assessment = "insufficient_samples"
+
+    if n_ok and pct_change is not None:
+        # Compare |delta| against combined spread (noise floor) using IQR/std heuristic
+        combined_std = float(
+            np.sqrt((baseline.std or 0.0) ** 2 + (candidate.std or 0.0) ** 2)
+        )
+        noise_margin = max(combined_std * 1.5, baseline.median * 0.02)
+        if baseline_samples and candidate_samples:
+            # Simple Welch-style t-statistic magnitude check (no scipy dependency)
+            a = np.asarray(baseline_samples, dtype=np.float64)
+            b = np.asarray(candidate_samples, dtype=np.float64)
+            se = float(
+                np.sqrt(
+                    np.var(a, ddof=1) / max(1, len(a))
+                    + np.var(b, ddof=1) / max(1, len(b))
+                )
+            )
+            if se > 0:
+                t_mag = abs(float(np.mean(b) - np.mean(a))) / se
+                meaningful = t_mag >= 2.0 and abs(delta_us) >= noise_margin
+            else:
+                meaningful = abs(delta_us) >= noise_margin
+        else:
+            meaningful = abs(delta_us) >= noise_margin
+
+        if not meaningful:
+            assessment = "within_noise"
+        elif delta_us < 0:
+            assessment = "improvement"
+        else:
+            assessment = "regression"
+
+    return {
+        "delta_us": delta_us,
+        "percent_change": pct_change,
+        "speedup": speedup,
+        "statistically_meaningful": meaningful,
+        "assessment": assessment,
+        "variability_cv_baseline": cv_base,
+        "variability_cv_candidate": cv_cand,
+    }
+
+
+_BENCHMARK_WORKER_SCRIPT = r"""
+import importlib.util
+import inspect
+import json
+import sys
+from pathlib import Path
+
+def load_module(path_str):
+    spec = importlib.util.spec_from_file_location("_kp_bench_mod", path_str)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load module from {path_str}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["_kp_bench_mod"] = module
+    sys.path.insert(0, str(Path(path_str).parent))
+    spec.loader.exec_module(module)
+    return module
+
+def resolve_launcher(fn, shape, dtype_name):
+    sig = inspect.signature(fn)
+    params = [
+        p for p in sig.parameters.values()
+        if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+    ]
+    if len(params) == 0:
+        return fn
+    if len(params) == 1:
+        return fn(shape)
+    return fn(shape, dtype_name)
+
+def time_launcher(torch, launcher, warmup, iters):
+    for _ in range(max(1, warmup)):
+        launcher()
+    torch.cuda.synchronize()
+    samples = []
+    for _ in range(iters):
+        s = torch.cuda.Event(enable_timing=True)
+        e = torch.cuda.Event(enable_timing=True)
+        s.record()
+        launcher()
+        e.record()
+        torch.cuda.synchronize()
+        samples.append(float(s.elapsed_time(e) * 1000.0))
+    return samples
+
+def main():
+    input_path, output_path = sys.argv[1], sys.argv[2]
+    task = json.loads(Path(input_path).read_text(encoding="utf-8"))
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            Path(output_path).write_text(json.dumps({
+                "status": "error",
+                "error_code": "CUDA_UNAVAILABLE",
+                "message": "CUDA GPU is unavailable for benchmarking.",
+            }), encoding="utf-8")
+            return
+
+        mod = load_module(task["kernel_path"])
+        base_fn = getattr(mod, task["baseline_fn"])
+        cand_fn = getattr(mod, task["candidate_fn"]) if task.get("candidate_fn") else None
+
+        warmup = int(task["warmup_iters"])
+        iters = int(task["measure_iters"])
+        rows = []
+        for dtype_name in task["dtypes"]:
+            for shape in task["shapes"]:
+                b_launch = resolve_launcher(base_fn, shape, dtype_name)
+                b_samples = time_launcher(torch, b_launch, warmup, iters)
+                row = {
+                    "shape": shape,
+                    "dtype": dtype_name,
+                    "baseline_samples_us": b_samples,
+                }
+                if cand_fn is not None:
+                    c_launch = resolve_launcher(cand_fn, shape, dtype_name)
+                    row["candidate_samples_us"] = time_launcher(torch, c_launch, warmup, iters)
+                rows.append(row)
+
+        Path(output_path).write_text(json.dumps({
+            "status": "success",
+            "measurement_source": "torch_cuda_events",
+            "rows": rows,
+        }), encoding="utf-8")
+    except Exception as exc:
+        Path(output_path).write_text(json.dumps({
+            "status": "error",
+            "error_code": "EXECUTION_FAILED",
+            "message": f"{type(exc).__name__}: {exc}",
+        }), encoding="utf-8")
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+def benchmark_kernel(
+    request: BenchmarkRequest,
+    config: ServerConfig,
+    store: ProbeStore,
+) -> BenchmarkResponse:
+    """Run fresh, reproducible benchmarks and optionally persist to SQLite history."""
+    kernel_path = validate_kernel_path(request.kernel_path, config)
+    expected = [request.baseline_fn]
+    if request.candidate_fn:
+        expected.append(request.candidate_fn)
+    validate_python_source(kernel_path, expected_symbols=expected)
+    source_hash = compute_file_sha256(kernel_path)
+
+    hw_info = detect_gpu_info(config, query_ncu_metrics=False)
+    dev_dict = device_summary_dict(hw_info, request.device_id)
+
+    if not hw_info.cuda_available:
+        return BenchmarkResponse(
+            status="error",
+            kernel_path=str(kernel_path),
+            baseline_fn=request.baseline_fn,
+            candidate_fn=request.candidate_fn,
+            device=dev_dict,
+            source_hash=source_hash,
+            error_code=ErrorCode.CUDA_UNAVAILABLE.value,
+            message="CUDA GPU is not available; kernel benchmarking requires a compatible GPU.",
+            hint="Call get_gpu_info to verify CUDA, PyTorch, and Triton availability.",
+        )
+
+    try:
+        worker = run_worker_script(
+            _BENCHMARK_WORKER_SCRIPT,
+            {
+                "kernel_path": str(kernel_path),
+                "baseline_fn": request.baseline_fn,
+                "candidate_fn": request.candidate_fn,
+                "shapes": request.shapes,
+                "dtypes": request.dtypes,
+                "warmup_iters": request.warmup_iters,
+                "measure_iters": request.measure_iters,
+            },
+            config=config,
+            timeout_s=request.timeout_s,
+            device_id=request.device_id,
+            mount_paths=[kernel_path],
+        )
+    except KernelProbeError as exc:
+        return BenchmarkResponse(
+            status="error",
+            kernel_path=str(kernel_path),
+            baseline_fn=request.baseline_fn,
+            candidate_fn=request.candidate_fn,
+            device=dev_dict,
+            source_hash=source_hash,
+            error_code=exc.code.value,
+            message=exc.message,
+            hint=exc.hint,
+        )
+
+    payload = worker.payload
+    if not worker.ok:
+        return BenchmarkResponse(
+            status="error",
+            kernel_path=str(kernel_path),
+            baseline_fn=request.baseline_fn,
+            candidate_fn=request.candidate_fn,
+            device=dev_dict,
+            source_hash=source_hash,
+            error_code=payload.get("error_code", ErrorCode.EXECUTION_FAILED.value),
+            message=payload.get("message", "Benchmark execution failed."),
+        )
+
+    entries: list[BenchmarkEntry] = []
+    for row in payload.get("rows", []):
+        b_samples = [float(x) for x in row["baseline_samples_us"]]
+        b_stats = compute_latency_stats(b_samples)
+        c_samples = row.get("candidate_samples_us")
+        if c_samples is not None:
+            c_float = [float(x) for x in c_samples]
+            c_stats = compute_latency_stats(c_float)
+            comp = compare_sample_distributions(
+                b_stats,
+                c_stats,
+                baseline_samples=b_samples,
+                candidate_samples=c_float,
+            )
+            entries.append(
+                BenchmarkEntry(
+                    shape=row["shape"],
+                    dtype=row["dtype"],
+                    baseline=b_stats,
+                    candidate=c_stats,
+                    **comp,
+                )
+            )
+        else:
+            entries.append(
+                BenchmarkEntry(
+                    shape=row["shape"],
+                    dtype=row["dtype"],
+                    baseline=b_stats,
+                    variability_cv_baseline=(
+                        round(b_stats.std / b_stats.mean, 4)
+                        if b_stats.std is not None and b_stats.mean and b_stats.mean > 0
+                        else None
+                    ),
+                )
+            )
+
+    cfg_dict = {
+        "shapes": request.shapes,
+        "dtypes": request.dtypes,
+        "warmup_iters": request.warmup_iters,
+        "measure_iters": request.measure_iters,
+        "device_id": request.device_id,
+    }
+
+    run_id: int | None = None
+    notes = ["Fresh measurements executed (cached benchmark timings are never reused)."]
+    if request.record_history and entries:
+        overall_median = float(
+            np.median(
+                [
+                    (e.candidate.median if e.candidate else e.baseline.median)
+                    for e in entries
+                ]
+            )
+        )
+        run_id = store.record_benchmark(
+            kernel_name=request.candidate_fn or request.baseline_fn,
+            kernel_path=str(kernel_path),
+            label=request.label,
+            source_hash=source_hash,
+            device=dev_dict,
+            compiler={
+                "triton_version": hw_info.triton_version,
+                "cuda_version": hw_info.cuda_runtime_version,
+                "pytorch_version": hw_info.pytorch_version,
+            },
+            config=cfg_dict,
+            measurement_source=str(payload.get("measurement_source", "torch_cuda_events")),
+            median_latency_us=round(overall_median, 4),
+            entries=[e.model_dump() for e in entries],
+        )
+        notes.append(f"Recorded benchmark run_id={run_id} in SQLite history.")
+
+    return BenchmarkResponse(
+        status="success",
+        kernel_path=str(kernel_path),
+        baseline_fn=request.baseline_fn,
+        candidate_fn=request.candidate_fn,
+        measurement_source=str(payload.get("measurement_source", "torch_cuda_events")),
+        device=dev_dict,
+        source_hash=source_hash,
+        config=cfg_dict,
+        entries=entries,
+        run_id=run_id,
+        notes=notes,
+    )
+
+
+def compare_kernel_versions(
+    request: CompareVersionsRequest,
+    store: ProbeStore,
+) -> CompareVersionsResponse:
+    """Compare two recorded benchmark history runs for latency, compiler, and parity regressions."""
+    baseline: dict[str, Any] | None = None
+    candidate: dict[str, Any] | None = None
+
+    if request.baseline_run_id is not None and request.candidate_run_id is not None:
+        baseline = store.get_benchmark(request.baseline_run_id)
+        candidate = store.get_benchmark(request.candidate_run_id)
+    else:
+        recent = store.list_benchmarks(kernel_name=request.kernel_name, limit=2)
+        if len(recent) >= 2:
+            candidate, baseline = recent[0], recent[1]
+        elif len(recent) == 1:
+            return CompareVersionsResponse(
+                status="error",
+                error_code=ErrorCode.INVALID_INPUT.value,
+                message="Only one benchmark run found; at least two runs are required for comparison.",
+            )
+
+    if baseline is None or candidate is None:
+        return CompareVersionsResponse(
+            status="error",
+            error_code=ErrorCode.INVALID_INPUT.value,
+            message="Requested benchmark run(s) were not found in SQLite history.",
+        )
+
+    warnings: list[str] = []
+    hw_match = baseline.get("hardware_fingerprint") == candidate.get("hardware_fingerprint")
+    if not hw_match:
+        warnings.append(
+            "Hardware fingerprints differ between baseline and candidate runs; latency comparisons may not be apples-to-apples."
+        )
+    if baseline.get("measurement_source") != candidate.get("measurement_source"):
+        warnings.append(
+            f"Measurement sources differ ({baseline.get('measurement_source')} vs {candidate.get('measurement_source')})."
+        )
+
+    regressions: list[RegressionItem] = []
+    improvements: list[RegressionItem] = []
+
+    # 1. Overall median latency comparison
+    b_lat = baseline.get("median_latency_us")
+    c_lat = candidate.get("median_latency_us")
+    if isinstance(b_lat, (int, float)) and isinstance(c_lat, (int, float)) and b_lat > 0:
+        pct = round(((c_lat - b_lat) / b_lat) * 100.0, 2)
+        delta = round(c_lat - b_lat, 4)
+        if pct > request.latency_regression_threshold_pct:
+            regressions.append(
+                RegressionItem(
+                    metric="median_latency_us",
+                    baseline_value=b_lat,
+                    candidate_value=c_lat,
+                    delta=delta,
+                    percent_change=pct,
+                    classification="regression",
+                    detail=f"Slowdown of {pct}% exceeds threshold ({request.latency_regression_threshold_pct}%).",
+                )
+            )
+        elif pct < -request.latency_regression_threshold_pct:
+            improvements.append(
+                RegressionItem(
+                    metric="median_latency_us",
+                    baseline_value=b_lat,
+                    candidate_value=c_lat,
+                    delta=delta,
+                    percent_change=pct,
+                    classification="improvement",
+                    detail=f"Speedup: latency reduced by {abs(pct)}%.",
+                )
+            )
+
+    # 2. Compiler metadata comparisons (registers, spills, shared memory)
+    b_meta = baseline.get("metadata") or {}
+    c_meta = candidate.get("metadata") or {}
+    for field, label in (
+        ("registers_per_thread", "Registers per thread"),
+        ("spill_stores", "Register spill stores"),
+        ("spill_loads", "Register spill loads"),
+        ("shared_memory_bytes", "Shared memory bytes"),
+    ):
+        bv = b_meta.get(field)
+        cv = c_meta.get(field)
+        if isinstance(bv, (int, float)) and isinstance(cv, (int, float)) and bv != cv:
+            delta = cv - bv
+            pct = round((delta / bv) * 100.0, 2) if bv > 0 else None
+            item = RegressionItem(
+                metric=field,
+                baseline_value=bv,
+                candidate_value=cv,
+                delta=delta,
+                percent_change=pct,
+                classification="regression" if delta > 0 else "improvement",
+                detail=f"{label} changed from {bv} to {cv}.",
+            )
+            if delta > 0:
+                regressions.append(item)
+            else:
+                improvements.append(item)
+
+    # 3. Compilation config changes
+    for cfg_key in ("num_warps", "num_stages"):
+        if b_meta.get(cfg_key) != c_meta.get(cfg_key) and (
+            b_meta.get(cfg_key) is not None or c_meta.get(cfg_key) is not None
+        ):
+            warnings.append(
+                f"Compilation setting '{cfg_key}' changed: {b_meta.get(cfg_key)} -> {c_meta.get(cfg_key)}."
+            )
+
+    # 4. Numerical accuracy regressions
+    b_parity = baseline.get("parity") or {}
+    c_parity = candidate.get("parity") or {}
+    b_err = b_parity.get("max_abs_err")
+    c_err = c_parity.get("max_abs_err")
+    if isinstance(b_err, (int, float)) and isinstance(c_err, (int, float)):
+        delta = c_err - b_err
+        if delta > request.parity_regression_tolerance:
+            regressions.append(
+                RegressionItem(
+                    metric="max_abs_err",
+                    baseline_value=b_err,
+                    candidate_value=c_err,
+                    delta=round(delta, 8),
+                    classification="regression",
+                    detail="Numerical max_abs_err increased beyond tolerance.",
+                )
+            )
+        elif delta < -request.parity_regression_tolerance:
+            improvements.append(
+                RegressionItem(
+                    metric="max_abs_err",
+                    baseline_value=b_err,
+                    candidate_value=c_err,
+                    delta=round(delta, 8),
+                    classification="improvement",
+                    detail="Numerical max_abs_err decreased.",
+                )
+            )
+    if b_parity.get("overall_pass") is True and c_parity.get("overall_pass") is False:
+        regressions.append(
+            RegressionItem(
+                metric="parity_overall_pass",
+                baseline_value=True,
+                candidate_value=False,
+                classification="regression",
+                detail="Candidate failed numerical parity whereas baseline passed.",
+            )
+        )
+
+    def _brief(run: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": run.get("id"),
+            "kernel_name": run.get("kernel_name"),
+            "label": run.get("label"),
+            "source_hash": run.get("source_hash"),
+            "hardware_fingerprint": run.get("hardware_fingerprint"),
+            "measurement_source": run.get("measurement_source"),
+            "median_latency_us": run.get("median_latency_us"),
+            "compiler": run.get("compiler"),
+            "created_at": run.get("created_at"),
+        }
+
+    return CompareVersionsResponse(
+        status="success",
+        baseline_run=_brief(baseline),
+        candidate_run=_brief(candidate),
+        hardware_match=hw_match,
+        has_regressions=bool(regressions),
+        regressions=regressions,
+        improvements=improvements,
+        warnings=warnings,
+    )

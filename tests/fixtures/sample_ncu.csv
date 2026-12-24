@@ -1,0 +1,17 @@
+==PROF== Connected to process 12345 (/usr/bin/python3)
+==PROF== Profiling "matmul_kernel" - 0: 0%....50%....100% - 8 passes
+"ID","Process ID","Process Name","Host Name","Kernel Name","Context","Stream","Block Size","Grid Size","Device","CC","Section Name","Metric Name","Metric Unit","Metric Value"
+"0","12345","python3","devbox","matmul_kernel(fp16*, fp16*, fp16*, int, int, int)","1","7","(128, 1, 1)","(16, 16, 1)","NVIDIA A100-SXM4-80GB","8.0","Command Line Profiler Metrics","gpu__time_duration.sum","nsecond","42,500"
+"0","12345","python3","devbox","matmul_kernel(fp16*, fp16*, fp16*, int, int, int)","1","7","(128, 1, 1)","(16, 16, 1)","NVIDIA A100-SXM4-80GB","8.0","Command Line Profiler Metrics","sm__warps_active.avg.pct_of_peak_sustained_active","%","28.4"
+"0","12345","python3","devbox","matmul_kernel(fp16*, fp16*, fp16*, int, int, int)","1","7","(128, 1, 1)","(16, 16, 1)","NVIDIA A100-SXM4-80GB","8.0","Command Line Profiler Metrics","sm__maximum_warps_per_active_cycle_pct","%","37.5"
+"0","12345","python3","devbox","matmul_kernel(fp16*, fp16*, fp16*, int, int, int)","1","7","(128, 1, 1)","(16, 16, 1)","NVIDIA A100-SXM4-80GB","8.0","Command Line Profiler Metrics","sm__throughput.avg.pct_of_peak_sustained_elapsed","%","74.2"
+"0","12345","python3","devbox","matmul_kernel(fp16*, fp16*, fp16*, int, int, int)","1","7","(128, 1, 1)","(16, 16, 1)","NVIDIA A100-SXM4-80GB","8.0","Command Line Profiler Metrics","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","68.9"
+"0","12345","python3","devbox","matmul_kernel(fp16*, fp16*, fp16*, int, int, int)","1","7","(128, 1, 1)","(16, 16, 1)","NVIDIA A100-SXM4-80GB","8.0","Command Line Profiler Metrics","dram__bytes.sum","byte","59,200,000"
+"0","12345","python3","devbox","matmul_kernel(fp16*, fp16*, fp16*, int, int, int)","1","7","(128, 1, 1)","(16, 16, 1)","NVIDIA A100-SXM4-80GB","8.0","Command Line Profiler Metrics","l1tex__data_bank_conflicts_pipe_lsu_mem_shared.sum","","1,240"
+"0","12345","python3","devbox","matmul_kernel(fp16*, fp16*, fp16*, int, int, int)","1","7","(128, 1, 1)","(16, 16, 1)","NVIDIA A100-SXM4-80GB","8.0","Command Line Profiler Metrics","smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.pct","%","52.1"
+"0","12345","python3","devbox","matmul_kernel(fp16*, fp16*, fp16*, int, int, int)","1","7","(128, 1, 1)","(16, 16, 1)","NVIDIA A100-SXM4-80GB","8.0","Command Line Profiler Metrics","l1tex__t_bytes_pipe_lsu_mem_local_op_st.sum","byte","2,048"
+"0","12345","python3","devbox","matmul_kernel(fp16*, fp16*, fp16*, int, int, int)","1","7","(128, 1, 1)","(16, 16, 1)","NVIDIA A100-SXM4-80GB","8.0","Command Line Profiler Metrics","launch__registers_per_thread","register/thread","144"
+"0","12345","python3","devbox","matmul_kernel(fp16*, fp16*, fp16*, int, int, int)","1","7","(128, 1, 1)","(16, 16, 1)","NVIDIA A100-SXM4-80GB","8.0","Command Line Profiler Metrics","launch__shared_mem_per_block_allocated","byte","65,536"
+"0","12345","python3","devbox","matmul_kernel(fp16*, fp16*, fp16*, int, int, int)","1","7","(128, 1, 1)","(16, 16, 1)","NVIDIA A100-SXM4-80GB","8.0","Command Line Profiler Metrics","sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active","%","61.5"
+"0","12345","python3","devbox","matmul_kernel(fp16*, fp16*, fp16*, int, int, int)","1","7","(128, 1, 1)","(16, 16, 1)","NVIDIA A100-SXM4-80GB","8.0","Command Line Profiler Metrics","lts__t_sector_hit_rate.pct","%","n/a"
+==PROF== Disconnected from process 12345
