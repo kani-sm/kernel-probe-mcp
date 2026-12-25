@@ -37,6 +37,7 @@ Designed with `vendor` / `backend_family` abstractions so future AMD ROCm (`amdg
 - **Python:** 3.11+
 - **Core dependencies:** `mcp>=1.28.0,<2.0.0` (pinned to official SDK v1.x for `mcp.server.fastmcp.FastMCP`; SDK v2.x renamed `FastMCP` to `MCPServer`), `pydantic>=2.7,<3`, `numpy>=1.26,<3`.
 - **Optional GPU dependencies:** PyTorch with CUDA support, Triton (`>=2.2.0`).
+- **Benchmark statistics:** SciPy is required for paired t-tests and confidence intervals when comparing baseline and candidate samples (`uv pip install scipy`).
 - **Optional profiling/binary tools:** NVIDIA Nsight Compute (`ncu`), `cuobjdump`, `nvdisasm`, `nvidia-smi`.
 
 The server **starts cleanly without CUDA, PyTorch, Triton, or `ncu`**.
@@ -49,6 +50,9 @@ uv sync --extra dev
 # GPU host (install PyTorch CUDA wheel matching your driver, then extras)
 uv pip install torch --index-url https://download.pytorch.org/whl/cu124
 uv pip install -e ".[gpu,dev]"
+
+# Required for paired benchmark significance tests
+uv pip install scipy
 ```
 
 ### Nsight Compute Installation
@@ -119,6 +123,30 @@ All user-provided kernel modules are treated as untrusted:
   "test_edge_cases": true
 }
 ```
+
+### Benchmark measurement and statistical methodology
+
+`benchmark_kernel` reports two complementary timing views when CUDA Graph support is available:
+
+- **CUDA-event measurements:** Baseline and candidate launchers are measured in batches, with the order interleaved across iterations. Reported latency is the batch duration divided by the number of launches. This view includes launcher/dispatch effects visible within the CUDA-event measurement window; it is not a pure kernel-only measurement.
+- **CUDA Graph replay measurements:** Each launcher is captured into a CUDA Graph and replayed for timing. This reduces repeated host-side launch overhead and helps distinguish dispatch overhead from device execution costs. Graph capture/replay must be supported by the workload and runtime.
+
+Baseline and candidate observations are collected as pairs. The statistical comparison uses the paired latency differences (`candidate - baseline`) and a paired, two-sided t-test. Its confidence interval is a t-based confidence interval for the **mean paired difference**. The median latency delta and percentage change are descriptive summaries; they are not the quantity tested by the t-test.
+
+A result is marked statistically meaningful only when all of the following hold:
+
+1. At least 30 valid paired observations are available by default.
+2. The paired t-test meets the selected confidence level.
+3. The confidence interval excludes zero.
+4. The mean change meets the practical-change threshold (2% of the baseline median).
+
+If observations are insufficient, invalid, or have effectively no variation in paired differences, the assessment remains inconclusive rather than claiming an improvement or regression. Install SciPy to enable this statistical comparison:
+
+```bash
+uv pip install scipy
+```
+
+Interpret benchmark results in context: small kernels can be dominated by launch overhead, and measurements vary with GPU clocks, thermal state, contention, driver/runtime versions, and workload shape. Repeat measurements on an otherwise idle target GPU before drawing performance conclusions.
 
 ---
 
@@ -209,7 +237,7 @@ uv run python tests/benchmarks/bench_overhead.py
 - **Heuristic IR analysis:** Structural instruction counts use regex scanning (labeled `analysis_method: "heuristic_text_scan"`), not full MLIR/PTX semantic CFG/DFG parsing.
 - **Subprocess isolation:** Not a sandbox against hostile code; use container mode for untrusted workloads.
 - **AMD ROCm & CUDA C++ source compilation:** Architecture supports future extension (`vendor`, `backend_family`), but live compilation/profiling currently targets NVIDIA Triton kernels only.
-- **Statistical testing:** Uses a conservative sample-size + Welch-like spread check without SciPy.
+- **Statistical testing:** Paired t-test and matching t-based confidence interval require at least 30 valid paired samples by default and SciPy. The assessment also applies a 2% practical-change threshold; statistical significance alone is not sufficient.
 - **GPU verification:** In environments without NVIDIA hardware, live GPU/Triton/`ncu` integration tests are skipped and explicitly reported as unverified.
 
 ## License
