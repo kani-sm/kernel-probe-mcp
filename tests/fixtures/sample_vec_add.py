@@ -97,3 +97,24 @@ def launch_vec_add() -> torch.Tensor:
     if _DEFAULT_LAUNCHER is None:
         _DEFAULT_LAUNCHER = make_launcher([1048576], "float32")
     return _DEFAULT_LAUNCHER()
+
+
+def make_torch_launcher(shape=None, dtype_name="float32"):
+    """PyTorch eager baseline launcher."""
+    dtype_map = {
+        "float16": torch.float16,
+        "bfloat16": torch.bfloat16,
+        "float32": torch.float32,
+    }
+    x = torch.randn(shape or [1048576], device="cuda", dtype=dtype_map[dtype_name])
+    y = torch.randn_like(x)
+
+    def run():
+        return torch_vector_add_ref(x, y)
+
+    return run
+
+
+def make_triton_launcher(shape=None, dtype_name="float32"):
+    """Triton candidate launcher."""
+    return make_launcher(shape, dtype_name)

@@ -144,7 +144,7 @@ def warmup_launcher(torch, launcher, warmup):
 
 
 def measure_batch(torch, launcher, batch_size=20):
-    """Measure multiple launches and return average latency per launch."""
+    # Measure multiple launches and return average latency per launch.
     start = torch.cuda.Event(enable_timing=True)
     end = torch.cuda.Event(enable_timing=True)
 
@@ -152,7 +152,6 @@ def measure_batch(torch, launcher, batch_size=20):
 
     for _ in range(batch_size):
         launcher()
-
     end.record()
     torch.cuda.synchronize()
 
@@ -182,46 +181,46 @@ def main():
         for dtype_name in task["dtypes"]:
             for shape in task["shapes"]:
                 
-            b_launch = resolve_launcher(base_fn, shape, dtype_name)
+                b_launch = resolve_launcher(base_fn, shape, dtype_name)
 
-            c_launch = (
-                resolve_launcher(cand_fn, shape, dtype_name)
-                if cand_fn is not None else None
-            )
+                c_launch = (
+                    resolve_launcher(cand_fn, shape, dtype_name)
+                    if cand_fn is not None else None
+                )
 
-            warmup_launcher(torch, b_launch, warmup)
+                warmup_launcher(torch, b_launch, warmup)
 
-            if c_launch is not None:
-                warmup_launcher(torch, c_launch, warmup)
+                if c_launch is not None:
+                    warmup_launcher(torch, c_launch, warmup)
 
-            b_samples = []
-            c_samples = []
+                b_samples = []
+                c_samples = []
 
-            for i in range(iters):
-                if i % 2 == 0:
-                    b_samples.append(measure_batch(torch, b_launch))
-                    if c_launch is not None:
-                        c_samples.append(measure_batch(torch, c_launch))
-                else:
-                    if c_launch is not None:
-                        c_samples.append(measure_batch(torch, c_launch))
-                    b_samples.append(measure_batch(torch, b_launch))
+                for i in range(iters):
+                    if i % 2 == 0:
+                        b_samples.append(measure_batch(torch, b_launch))
+                        if c_launch is not None:
+                            c_samples.append(measure_batch(torch, c_launch))
+                    else:
+                        if c_launch is not None:
+                            c_samples.append(measure_batch(torch, c_launch))
+                        b_samples.append(measure_batch(torch, b_launch))
 
-            row = {
-                "shape": shape,
-                "dtype": dtype_name,
-                "baseline_samples_us": b_samples,
-            }
+                row = {
+                    "shape": shape,
+                    "dtype": dtype_name,
+                    "baseline_samples_us": b_samples,
+                }
 
-            if c_launch is not None:
-                row["candidate_samples_us"] = c_samples
+                if c_launch is not None:
+                    row["candidate_samples_us"] = c_samples
 
-            rows.append(row)
+                rows.append(row)
 
 
         Path(output_path).write_text(json.dumps({
             "status": "success",
-            "measurement_source": "torch_cuda_events",
+            "measurement_source": "torch_cuda_events_batched_interleaved",
             "rows": rows,
         }), encoding="utf-8")
     except Exception as exc:

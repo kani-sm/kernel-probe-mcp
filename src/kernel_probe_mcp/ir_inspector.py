@@ -421,7 +421,7 @@ def main():
             src = tc.ASTSource(
                 fn=jit_fn,
                 signature=signature,
-                constants=constexprs,
+                constexprs=constexprs,
             )
             compiled = triton.compile(src, options={"num_warps": num_warps, "num_stages": num_stages})
         else:
