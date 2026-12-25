@@ -159,21 +159,6 @@ def measure_batch(torch, launcher, batch_size=20):
     elapsed_us = start.elapsed_time(end) * 1000.0
     return elapsed_us / batch_size
 
-def time_launcher(torch, launcher, warmup, iters):
-    for _ in range(max(1, warmup)):
-        launcher()
-    torch.cuda.synchronize()
-    samples = []
-    for _ in range(iters):
-        s = torch.cuda.Event(enable_timing=True)
-        e = torch.cuda.Event(enable_timing=True)
-        s.record()
-        launcher()
-        e.record()
-        torch.cuda.synchronize()
-        samples.append(float(s.elapsed_time(e) * 1000.0))
-    return samples
-
 def main():
     input_path, output_path = sys.argv[1], sys.argv[2]
     task = json.loads(Path(input_path).read_text(encoding="utf-8"))
