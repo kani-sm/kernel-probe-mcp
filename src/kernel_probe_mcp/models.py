@@ -22,7 +22,6 @@ class InspectIRRequest(BaseModel):
     """Input schema for ``inspect_triton_ir``."""
 
     model_config = ConfigDict(extra="forbid")
-
     kernel_path: str = Field(
         ...,
         min_length=1,
@@ -524,6 +523,10 @@ class BenchmarkEntry(BaseModel):
     dtype: str
     baseline: LatencyStats
     candidate: LatencyStats | None = None
+    baseline_cuda_graph: LatencyStats | None = None
+    candidate_cuda_graph: LatencyStats | None = None
+    cuda_graph_delta_us: float | None = None
+    cuda_graph_percent_change: float | None = None
     delta_us: float | None = None
     percent_change: float | None = None
     speedup: float | None = None

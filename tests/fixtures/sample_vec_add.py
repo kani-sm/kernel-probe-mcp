@@ -100,21 +100,56 @@ def launch_vec_add() -> torch.Tensor:
 
 
 def make_torch_launcher(shape=None, dtype_name="float32"):
-    """PyTorch eager baseline launcher."""
+    """PyTorch baseline with preallocated output."""
     dtype_map = {
         "float16": torch.float16,
         "bfloat16": torch.bfloat16,
         "float32": torch.float32,
     }
-    x = torch.randn(shape or [1048576], device="cuda", dtype=dtype_map[dtype_name])
+
+    x = torch.randn(
+        shape or [1048576],
+        device="cuda",
+        dtype=dtype_map[dtype_name],
+    )
     y = torch.randn_like(x)
+    out = torch.empty_like(x)
 
     def run():
-        return torch_vector_add_ref(x, y)
+        torch.add(x, y, out=out)
+        return out
 
     return run
 
 
 def make_triton_launcher(shape=None, dtype_name="float32"):
-    """Triton candidate launcher."""
-    return make_launcher(shape, dtype_name)
+    """Triton candidate with preallocated output."""
+    dtype_map = {
+        "float16": torch.float16,
+        "bfloat16": torch.bfloat16,
+        "float32": torch.float32,
+    }
+
+    x = torch.randn(
+        shape or [1048576],
+        device="cuda",
+        dtype=dtype_map[dtype_name],
+    )
+    y = torch.randn_like(x)
+    out = torch.empty_like(x)
+    n_elements = x.numel()
+    block_size = 1024
+
+    def run():
+        if n_elements > 0:
+            grid = (triton.cdiv(n_elements, block_size),)
+            vector_add_kernel[grid](
+                x,
+                y,
+                out,
+                n_elements,
+                BLOCK_SIZE=block_size,
+            )
+        return out
+
+    return run

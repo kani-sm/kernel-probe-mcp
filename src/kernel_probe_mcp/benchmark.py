@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import traceback
 import numpy as np
 
 from .cache import ProbeStore
@@ -158,6 +159,42 @@ def measure_batch(torch, launcher, batch_size=20):
     elapsed_us = start.elapsed_time(end) * 1000.0
     return elapsed_us / batch_size
 
+
+
+def capture_cuda_graph_batch(torch, launcher, batch_size=20):
+    # Capture the launcher once; reuse the graph for subsequent measurements.
+    torch.cuda.synchronize()
+
+    graph = torch.cuda.CUDAGraph()
+
+    with torch.cuda.graph(graph):
+        for _ in range(batch_size):
+            launcher()
+
+    torch.cuda.synchronize()
+
+    # Warm up graph replay before collecting measurements.
+    for _ in range(5):
+        graph.replay()
+
+    torch.cuda.synchronize()
+    return graph
+
+
+def measure_cuda_graph(torch, graph, batch_size=20):
+    start = torch.cuda.Event(enable_timing=True)
+    end = torch.cuda.Event(enable_timing=True)
+
+    start.record()
+    graph.replay()
+    end.record()
+
+    torch.cuda.synchronize()
+
+    elapsed_us = start.elapsed_time(end) * 1000.0
+    return elapsed_us / batch_size
+
+
 def main():
     input_path, output_path = sys.argv[1], sys.argv[2]
     task = json.loads(Path(input_path).read_text(encoding="utf-8"))
@@ -195,25 +232,51 @@ def main():
 
                 b_samples = []
                 c_samples = []
+                b_graph_samples = []
+                c_graph_samples = []
+
+                # Capture each launcher's graph once.
+                b_graph = capture_cuda_graph_batch(torch, b_launch)
+
+                c_graph = (
+                    capture_cuda_graph_batch(torch, c_launch)
+                    if c_launch is not None else None
+                )
 
                 for i in range(iters):
                     if i % 2 == 0:
                         b_samples.append(measure_batch(torch, b_launch))
+                        b_graph_samples.append(
+                            measure_cuda_graph(torch, b_graph)
+                        )
+
                         if c_launch is not None:
                             c_samples.append(measure_batch(torch, c_launch))
+                            c_graph_samples.append(
+                                measure_cuda_graph(torch, c_graph)
+                            )
                     else:
                         if c_launch is not None:
                             c_samples.append(measure_batch(torch, c_launch))
+                            c_graph_samples.append(
+                                measure_cuda_graph(torch, c_graph)
+                            )
+
                         b_samples.append(measure_batch(torch, b_launch))
+                        b_graph_samples.append(
+                            measure_cuda_graph(torch, b_graph)
+                        )
 
                 row = {
                     "shape": shape,
                     "dtype": dtype_name,
                     "baseline_samples_us": b_samples,
+                    "baseline_cuda_graph_samples_us": b_graph_samples,
                 }
 
                 if c_launch is not None:
                     row["candidate_samples_us"] = c_samples
+                    row["candidate_cuda_graph_samples_us"] = c_graph_samples
 
                 rows.append(row)
 
@@ -227,7 +290,7 @@ def main():
         Path(output_path).write_text(json.dumps({
             "status": "error",
             "error_code": "EXECUTION_FAILED",
-            "message": f"{type(exc).__name__}: {exc}",
+            "message": traceback.format_exc(),
         }), encoding="utf-8")
 
 if __name__ == "__main__":
@@ -311,10 +374,27 @@ def benchmark_kernel(
     for row in payload.get("rows", []):
         b_samples = [float(x) for x in row["baseline_samples_us"]]
         b_stats = compute_latency_stats(b_samples)
+        b_graph_samples = [
+          float(x)
+          for x in row.get("baseline_cuda_graph_samples_us", [])
+        ]
+        b_graph_stats = (
+        compute_latency_stats(b_graph_samples)
+        if b_graph_samples else None
+      )
+      
         c_samples = row.get("candidate_samples_us")
         if c_samples is not None:
             c_float = [float(x) for x in c_samples]
             c_stats = compute_latency_stats(c_float)
+            c_graph_samples = [
+                float(x)
+                for x in row.get("candidate_cuda_graph_samples_us", [])
+            ]
+            c_graph_stats = (
+                compute_latency_stats(c_graph_samples)
+                if c_graph_samples else None
+            )
             comp = compare_sample_distributions(
                 b_stats,
                 c_stats,
@@ -327,6 +407,20 @@ def benchmark_kernel(
                     dtype=row["dtype"],
                     baseline=b_stats,
                     candidate=c_stats,
+                    baseline_cuda_graph=b_graph_stats,
+                    candidate_cuda_graph=c_graph_stats,
+                    cuda_graph_delta_us=(
+                        round(c_graph_stats.median - b_graph_stats.median, 4)
+                        if b_graph_stats and c_graph_stats else None
+                    ),
+                    cuda_graph_percent_change=(
+                        round(
+                            (c_graph_stats.median / b_graph_stats.median - 1) * 100,
+                            2,
+                        )
+                        if b_graph_stats and c_graph_stats and b_graph_stats.median > 0
+                        else None
+                    ),
                     **comp,
                 )
             )
@@ -336,6 +430,7 @@ def benchmark_kernel(
                     shape=row["shape"],
                     dtype=row["dtype"],
                     baseline=b_stats,
+                    baseline_cuda_graph=b_graph_stats,
                     variability_cv_baseline=(
                         round(b_stats.std / b_stats.mean, 4)
                         if b_stats.std is not None and b_stats.mean and b_stats.mean > 0
