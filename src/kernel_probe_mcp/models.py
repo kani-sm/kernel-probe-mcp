@@ -534,6 +534,15 @@ class BenchmarkEntry(BaseModel):
     assessment: str = "baseline_only"
     variability_cv_baseline: float | None = None
     variability_cv_candidate: float | None = None
+    cuda_graph_statistically_meaningful: bool = False
+    cuda_graph_assessment: str = "insufficient_samples"
+    cuda_graph_p_value: float | None = None
+    cuda_graph_confidence_interval_low_us: float | None = None
+    cuda_graph_confidence_interval_high_us: float | None = None
+    mean_delta_us: float | None = None
+    p_value: float | None = None
+    confidence_interval_low_us: float | None = None
+    confidence_interval_high_us: float | None = None
 
 
 class BenchmarkResponse(BaseModel):

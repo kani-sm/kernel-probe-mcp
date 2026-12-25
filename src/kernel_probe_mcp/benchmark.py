@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from typing import Any
 
-import traceback
 import numpy as np
 
 from .cache import ProbeStore
@@ -36,76 +35,132 @@ def compare_sample_distributions(
     *,
     baseline_samples: list[float] | None = None,
     candidate_samples: list[float] | None = None,
-    min_samples: int = 10,
+    min_samples: int = 30,
+    confidence_level: float = 0.95,
 ) -> dict[str, Any]:
-    """Compare baseline vs candidate latency conservatively."""
-    delta_us = round(candidate.median - baseline.median, 4)
-    pct_change = (
-        round(((candidate.median - baseline.median) / baseline.median) * 100.0, 2)
-        if baseline.median > 0
-        else None
-    )
-    speedup = (
-        round(baseline.median / candidate.median, 4)
-        if candidate.median > 0
-        else None
-    )
+    """Compare paired latency samples using a paired t-test and t-based CI."""
+    from scipy import stats
+
+    if not 0.0 < confidence_level < 1.0:
+      raise ValueError("confidence_level must be between 0 and 1")
 
     cv_base = (
         round(baseline.std / baseline.mean, 4)
-        if baseline.std is not None and baseline.mean and baseline.mean > 0
+        if baseline.std is not None
+        and baseline.mean
+        and baseline.mean > 0
         else None
     )
+
     cv_cand = (
         round(candidate.std / candidate.mean, 4)
-        if candidate.std is not None and candidate.mean and candidate.mean > 0
+        if candidate.std is not None
+        and candidate.mean
+        and candidate.mean > 0
         else None
     )
 
-    n_ok = baseline.samples >= min_samples and candidate.samples >= min_samples
-    meaningful = False
-    assessment = "insufficient_samples"
-
-    if n_ok and pct_change is not None:
-        # Compare |delta| against combined spread (noise floor) using IQR/std heuristic
-        combined_std = float(
-            np.sqrt((baseline.std or 0.0) ** 2 + (candidate.std or 0.0) ** 2)
-        )
-        noise_margin = max(combined_std * 1.5, baseline.median * 0.02)
-        if baseline_samples and candidate_samples:
-            # Simple Welch-style t-statistic magnitude check (no scipy dependency)
-            a = np.asarray(baseline_samples, dtype=np.float64)
-            b = np.asarray(candidate_samples, dtype=np.float64)
-            se = float(
-                np.sqrt(
-                    np.var(a, ddof=1) / max(1, len(a))
-                    + np.var(b, ddof=1) / max(1, len(b))
-                )
+    result = {
+        "delta_us": round(candidate.median - baseline.median, 4),
+        "percent_change": (
+            round(
+                (candidate.median - baseline.median)
+                / baseline.median * 100.0,
+                2,
             )
-            if se > 0:
-                t_mag = abs(float(np.mean(b) - np.mean(a))) / se
-                meaningful = t_mag >= 2.0 and abs(delta_us) >= noise_margin
-            else:
-                meaningful = abs(delta_us) >= noise_margin
-        else:
-            meaningful = abs(delta_us) >= noise_margin
-
-        if not meaningful:
-            assessment = "within_noise"
-        elif delta_us < 0:
-            assessment = "improvement"
-        else:
-            assessment = "regression"
-
-    return {
-        "delta_us": delta_us,
-        "percent_change": pct_change,
-        "speedup": speedup,
-        "statistically_meaningful": meaningful,
-        "assessment": assessment,
+            if baseline.median > 0
+            else None
+        ),
+        "mean_delta_us": None,
+        "speedup": (
+            round(baseline.median / candidate.median, 4)
+            if candidate.median > 0
+            else None
+        ),
+        "statistically_meaningful": False,
+        "assessment": "insufficient_samples",
         "variability_cv_baseline": cv_base,
         "variability_cv_candidate": cv_cand,
+        "p_value": None,
+        "confidence_interval_low_us": None,
+        "confidence_interval_high_us": None,
     }
+
+    if baseline_samples is None or candidate_samples is None:
+        return result
+
+    a = np.asarray(baseline_samples, dtype=np.float64)
+    b = np.asarray(candidate_samples, dtype=np.float64)
+
+    if len(a) != len(b):
+        return result
+
+    # Remove invalid observations without breaking sample pairing.
+    valid = np.isfinite(a) & np.isfinite(b)
+    differences = b[valid] - a[valid]
+
+    if len(differences) < min_samples:
+        return result
+
+    mean_delta = float(np.mean(differences))
+    result["mean_delta_us"] = round(mean_delta, 4)
+
+    # A paired t-test cannot reliably estimate uncertainty
+    # when all paired differences are identical.
+    difference_std = float(np.std(differences, ddof=1))
+
+    variance_tolerance = 1e-12 * max(1.0, abs(mean_delta))
+
+    if (
+        not np.isfinite(difference_std)
+        or difference_std <= variance_tolerance
+    ):
+        result["assessment"] = "insufficient_variability"
+        return result
+
+    # Paired t-test: tests whether the mean paired difference is zero.
+    test = stats.ttest_1samp(differences, popmean=0.0)
+
+    if not np.isfinite(test.pvalue):
+        return result
+
+    alpha = 1.0 - confidence_level
+
+    # Confidence interval from the same paired t-test.
+    ci = test.confidence_interval(
+        confidence_level=confidence_level
+    )
+
+    ci_low = float(ci.low)
+    ci_high = float(ci.high)
+
+    # Require statistical evidence and a practically relevant change.
+    practical_threshold_us = baseline.median * 0.02
+
+    ci_excludes_zero = ci_low > 0 or ci_high < 0
+
+    meaningful = (
+        test.pvalue < alpha
+        and ci_excludes_zero
+        and abs(mean_delta) >= practical_threshold_us
+    )
+
+    if not meaningful:
+        assessment = "within_noise"
+    elif mean_delta < 0:
+        assessment = "improvement"
+    else:
+        assessment = "regression"
+
+    result.update({
+        "statistically_meaningful": bool(meaningful),
+        "assessment": assessment,
+        "p_value": float(test.pvalue),
+        "confidence_interval_low_us": round(float(ci_low), 4),
+        "confidence_interval_high_us": round(float(ci_high), 4),
+    })
+
+    return result
 
 
 _BENCHMARK_WORKER_SCRIPT = r"""
@@ -217,7 +272,7 @@ def main():
         rows = []
         for dtype_name in task["dtypes"]:
             for shape in task["shapes"]:
-                
+
                 b_launch = resolve_launcher(base_fn, shape, dtype_name)
 
                 c_launch = (
@@ -283,7 +338,7 @@ def main():
 
         Path(output_path).write_text(json.dumps({
             "status": "success",
-            "measurement_source": "torch_cuda_events_batched_interleaved",
+            "measurement_source": "torch_cuda_events_batched_interleaved+cuda_graph_replay",
             "rows": rows,
         }), encoding="utf-8")
     except Exception as exc:
@@ -382,7 +437,7 @@ def benchmark_kernel(
         compute_latency_stats(b_graph_samples)
         if b_graph_samples else None
       )
-      
+
         c_samples = row.get("candidate_samples_us")
         if c_samples is not None:
             c_float = [float(x) for x in c_samples]
@@ -400,6 +455,16 @@ def benchmark_kernel(
                 c_stats,
                 baseline_samples=b_samples,
                 candidate_samples=c_float,
+            )
+            graph_comp = (
+                compare_sample_distributions(
+                    b_graph_stats,
+                    c_graph_stats,
+                    baseline_samples=b_graph_samples,
+                    candidate_samples=c_graph_samples,
+                )
+                if b_graph_stats and c_graph_stats
+                else {}
             )
             entries.append(
                 BenchmarkEntry(
@@ -420,6 +485,19 @@ def benchmark_kernel(
                         )
                         if b_graph_stats and c_graph_stats and b_graph_stats.median > 0
                         else None
+                    ),
+                    cuda_graph_statistically_meaningful=graph_comp.get(
+                        "statistically_meaningful", False
+                    ),
+                    cuda_graph_assessment=graph_comp.get(
+                        "assessment", "insufficient_samples"
+                    ),
+                    cuda_graph_p_value=graph_comp.get("p_value"),
+                    cuda_graph_confidence_interval_low_us=graph_comp.get(
+                        "confidence_interval_low_us"
+                    ),
+                    cuda_graph_confidence_interval_high_us=graph_comp.get(
+                        "confidence_interval_high_us"
                     ),
                     **comp,
                 )

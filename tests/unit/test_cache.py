@@ -5,11 +5,26 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
+import pytest
+
 from kernel_probe_mcp.benchmark import compare_kernel_versions, compare_sample_distributions
 from kernel_probe_mcp.cache import ProbeStore, build_compilation_cache_key
 from kernel_probe_mcp.models import CompareVersionsRequest
 from kernel_probe_mcp.profiler import compute_latency_stats
 
+
+def test_compare_sample_distributions_rejects_invalid_confidence_level():
+    baseline = compute_latency_stats([10.0] * 30)
+    candidate = compute_latency_stats([9.0] * 30)
+
+    with pytest.raises(ValueError, match="confidence_level"):
+        compare_sample_distributions(
+            baseline,
+            candidate,
+            baseline_samples=[10.0] * 30,
+            candidate_samples=[9.0] * 30,
+            confidence_level=1.0,
+        )
 
 def test_cache_key_sensitivity() -> None:
     base = dict(
@@ -120,7 +135,7 @@ def test_compare_sample_distributions_conservative() -> None:
     assert res_small["assessment"] == "insufficient_samples"
 
     b_many = [10.0 + (i % 3) * 0.05 for i in range(30)]
-    c_many = [7.5 + (i % 3) * 0.05 for i in range(30)]
+    c_many = [7.5 + (i % 4) * 0.03 for i in range(30)]
     res_ok = compare_sample_distributions(
         compute_latency_stats(b_many),
         compute_latency_stats(c_many),
